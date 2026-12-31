@@ -1,0 +1,4 @@
+[linter]
+profile = "strict"
+level = "strict"
+diff_only = true

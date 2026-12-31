@@ -1,0 +1,196 @@
+name: CI & Packages
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      publish_pages:
+        description: Deploy the browser build to GitHub Pages
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  FLUTTER_VERSION: '3.50.4'
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: dart format --output=none --set-exit-if-changed apps/flight_app/lib apps/flight_app/test packages/flight_core
+      - run: flutter analyze --no-pub
+      - run: dart test
+        working-directory: packages/flight_core
+      - run: flutter test --no-pub
+        working-directory: apps/flight_app
+
+  web:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/flight_app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Build for a Pages project path
+        id: web-build
+        shell: bash
+        run: |
+          repo="${GITHUB_REPOSITORY#*/}"
+          base="/$repo/"
+          if [[ "${repo,,}" == "${GITHUB_REPOSITORY_OWNER,,}.github.io" ]]; then base=/; fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          flutter build web --release --no-pub --no-web-resources-cdn --base-href "$base"
+          python3 ../../scripts/package_web.py build/web
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-1.66.1-${{ runner.os }}
+      - name: Test offline browser restart
+        env:
+          FLIGHT_BASE: ${{ steps.web-build.outputs.base }}
+        run: |
+          uvx --from playwright==1.66.1 playwright install --with-deps chromium
+          uv run --no-project --with playwright==1.66.1 python ../../tests/web_offline_smoke.py build/web --base "$FLIGHT_BASE"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: apps/flight_app/build/web
+      - uses: actions/upload-pages-artifact@v5
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_pages && github.ref == 'refs/heads/main'
+        with:
+          path: apps/flight_app/build/web
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows
+            runner: windows-2025
+            artifact: windows-x64
+          - target: linux
+            runner: ubuntu-24.04
+            artifact: linux-amd64
+          - target: macos
+            runner: macos-15
+            artifact: macos-arm64
+          - target: macos
+            runner: macos-15-intel
+            artifact: macos-x64
+          - target: apk
+            runner: ubuntu-24.04
+            artifact: android
+          - target: ios
+            runner: macos-15
+            artifact: ios-simulator
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        working-directory: apps/flight_app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        if: matrix.target == 'apk'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - name: Install Linux runner dependencies
+        if: matrix.target == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+      - run: flutter pub get --enforce-lockfile
+      - name: Build native application
+        if: matrix.target != 'ios'
+        run: flutter build ${{ matrix.target }} --release --no-pub
+      - name: Build iOS simulator application
+        if: matrix.target == 'ios'
+        run: flutter build ios --simulator --debug --no-codesign --no-pub
+      - name: Read package version
+        shell: bash
+        run: |
+          version=$(sed -nE 's/^version: ([^+[:space:]]+).*/\1/p' pubspec.yaml | tr -d '\r')
+          test -n "$version"
+          echo "APP_VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p packages-out
+      - name: Package Windows setup executable
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}/NSIS/makensis.exe")) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ../../scripts/package_windows.ps1 -BundleDirectory build/windows/x64/runner/Release -OutputExe packages-out/flight-app-windows-x64-setup.exe -Version $env:APP_VERSION
+      - name: Package Debian installer and tarball
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          bash ../../scripts/package_linux.sh build/linux/x64/release/bundle packages-out/flight-app-linux-amd64.deb "$APP_VERSION"
+          mkdir -p tarball-stage
+          cp -a build/linux/x64/release/bundle/. tarball-stage/
+          cp ../../scripts/install-tarball.sh tarball-stage/install.sh
+          chmod +x tarball-stage/install.sh
+          tar -czf packages-out/flight-app-linux-amd64.tar.gz -C tarball-stage .
+      - name: Package macOS disk image
+        if: matrix.target == 'macos'
+        shell: bash
+        run: |
+          package=$(mktemp -d)
+          ditto 'build/macos/Build/Products/Release/Flight App.app' "$package/Flight App.app"
+          ln -s /Applications "$package/Applications"
+          hdiutil create -volname 'Flight App' -srcfolder "$package" -ov -format UDZO "packages-out/flight-app-${{ matrix.artifact }}.dmg"
+      - name: Package Android APK
+        if: matrix.target == 'apk'
+        run: cp build/app/outputs/flutter-apk/app-release.apk packages-out/flight-app-android-preview.apk
+      - name: Package iOS simulator build
+        if: matrix.target == 'ios'
+        run: ditto -c -k --keepParent build/ios/iphonesimulator/Runner.app packages-out/flight-app-ios-simulator.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}
+          path: apps/flight_app/packages-out
+          if-no-files-found: error
+
+  deploy-pages:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_pages && github.ref == 'refs/heads/main'
+    needs: web
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v6
+        with:
+          enablement: true
+      - id: deployment
+        uses: actions/deploy-pages@v5

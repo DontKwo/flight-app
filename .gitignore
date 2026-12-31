@@ -1,0 +1,8 @@
+.dart_tool/
+.flutter-plugins-dependencies
+build/
+coverage/
+packages-out/
+__pycache__/
+.venv/
+.ai_checkpoints/

@@ -1,0 +1,10 @@
+{
+  "source": "https://aeronav.faa.gov/visual/12-24-2026/sectional-files/Seattle.zip",
+  "title": "FAA Seattle Sectional",
+  "effectiveUtc": "2026-12-24T09:01:00Z",
+  "expiresUtc": "2027-02-18T09:01:00Z",
+  "west": -122.6953125,
+  "south": 47.15984001304432,
+  "east": -121.64062499999999,
+  "north": 47.98992166741418
+}
